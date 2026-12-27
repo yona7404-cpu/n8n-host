@@ -122,11 +122,15 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # n8n is tested against Node 20/22. The newest LTS is ahead of that, and a
-          # too-new Node is the most common reason n8n refuses to start.
+          # n8n 2.36 and newer require Node 24. It also decides whether the native
+          # isolated-vm dependency has to be compiled: its prebuilt binaries are
+          # published per Node ABI, and the isolated-vm that n8n pulls only ships the
+          # Node 24 ABI for win32-x64. On Node 22 there is no matching prebuild, npm
+          # falls back to node-gyp, and there is no C++ toolchain on the runner, so the
+          # whole install fails. On Node 24 it downloads a binary and compiles nothing.
           $index = Invoke-RestMethod -Uri 'https://nodejs.org/dist/index.json'
-          $target = $index | Where-Object { $_.version -like 'v22.*' } | Select-Object -First 1
-          if (-not $target) { throw 'Could not find a Node.js 22 release.' }
+          $target = $index | Where-Object { $_.version -like 'v24.*' } | Select-Object -First 1
+          if (-not $target) { throw 'Could not find a Node.js 24 release.' }
           $version = $target.version
           $msi = Join-Path $env:TEMP "node-$version-x64.msi"
           Invoke-WebRequest -Uri "https://nodejs.org/dist/$version/node-$version-x64.msi" -OutFile $msi -UseBasicParsing
