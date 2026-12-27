@@ -277,6 +277,8 @@ jobs:
 
       - name: 7. Session, with a backup every 10 minutes
         shell: pwsh
+        env:
+          N8N_KEY: ${{ secrets.N8N_KEY }}
         run: |
           $ErrorActionPreference = 'Stop'
           $minutes = [int]$env:SESSION_MINUTES
@@ -295,18 +297,35 @@ jobs:
             '--exclude', '**/*.sqlite',
             '--exclude', '**/*.sqlite-wal',
             '--exclude', '**/*.sqlite-shm',
-            '--exclude', '**/tools/npm-cache/**'
+            '--exclude', '**/tools/npm-cache/**',
+            '--exclude', 'tools/npm-cache/**',
+            '--exclude', 'npm-cache/**'
           )
+
+          $n8nCmd = Join-Path $env:N8N_PREFIX 'n8n.cmd'
 
           $end = (Get-Date).AddMinutes($minutes)
           while ($true) {
             $remaining = [int](($end - (Get-Date)).TotalSeconds)
             if ($remaining -le 0) { break }
             Start-Sleep -Seconds ([Math]::Min(600, $remaining))
+
+            # Export the workflows before each backup, so the frequent copy carries
+            # something worth restoring. Workflows only: exporting credentials with
+            # --backup writes them decrypted, and that must never land on Drive.
+            if (Test-Path $n8nCmd) {
+              $env:N8N_USER_FOLDER = $env:N8N_HOME
+              $env:N8N_ENCRYPTION_KEY = $env:N8N_KEY
+              & $n8nCmd export:workflow --backup --output=$env:N8N_BACKUP 2>&1 | Out-Null
+            }
+
             if ($rclone -and $env:BACKUP_OK -eq 'true') {
-              Write-Host "Backup at $(Get-Date -Format o)"
+              $sw = [Diagnostics.Stopwatch]::StartNew()
               & $rclone sync $env:WORKSPACE_DIR $env:BACKUP_REMOTE --create-empty-src-dirs --max-delete 500 --transfers 8 --checkers 8 --timeout 10m @excludes
-              if ($LASTEXITCODE -ne 0) { Write-Warning "Backup exited $LASTEXITCODE; retrying next cycle." }
+              $code = $LASTEXITCODE
+              $sw.Stop()
+              Write-Host "Backup at $(Get-Date -Format o) took $([int]$sw.Elapsed.TotalSeconds)s, exit $code"
+              if ($code -ne 0) { Write-Warning "Backup exited $code; retrying next cycle." }
             }
           }
 
