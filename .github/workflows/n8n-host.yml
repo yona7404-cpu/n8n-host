@@ -41,6 +41,7 @@ jobs:
           TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
           N8N_KEY: ${{ secrets.N8N_KEY }}
+          GH_PAT: ${{ secrets.GH_PAT }}
         run: |
           $missing = @()
           if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY))  { $missing += 'TS_AUTHKEY' }
@@ -48,6 +49,9 @@ jobs:
           if ([string]::IsNullOrWhiteSpace($env:N8N_KEY))     { $missing += 'N8N_KEY' }
           if ($missing.Count -gt 0) { throw "Missing repository secrets: $($missing -join ', ')" }
           if ($env:N8N_KEY.Length -lt 24) { throw 'N8N_KEY must be at least 24 characters.' }
+          if ([string]::IsNullOrWhiteSpace($env:GH_PAT)) {
+            Write-Warning 'GH_PAT is empty: n8n will run this one session and will not chain.'
+          }
 
       - name: 1. Join the tailnet
         shell: pwsh
@@ -164,6 +168,8 @@ jobs:
 
       - name: 5. Wait for n8n, then publish it with Funnel
         shell: pwsh
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
         run: |
           $ErrorActionPreference = 'Continue'
           $ready = $false
@@ -187,16 +193,30 @@ jobs:
           }
 
           & $env:TAILSCALE_EXE funnel --bg --yes 5678
-          Write-Host "funnel exit code: $LASTEXITCODE"
-          "N8N_STATUS=running" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          Write-Host "n8n is live at https://$env:TAILSCALE_DNS"
+          $funnelCode = $LASTEXITCODE
+          Write-Host "funnel exit code: $funnelCode"
+
+          $public = 'NOT PUBLISHED - the funnel command failed'
+          $status = 'local-only'
+          if ($funnelCode -eq 0) {
+            $public = "https://$env:TAILSCALE_DNS"
+            $status = 'running'
+            Write-Host "n8n is live at $public"
+          } else {
+            Write-Warning "Funnel failed with exit code $funnelCode. n8n is running on the runner but is not reachable from the internet."
+          }
+          "N8N_STATUS=$status" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          $chain = 'on'
+          if ([string]::IsNullOrWhiteSpace($env:GH_PAT)) { $chain = 'OFF - GH_PAT is empty' }
 
           @(
             '## n8n',
             '',
-            "- URL: https://$env:TAILSCALE_DNS",
+            "- Public URL: $public",
             "- Backups: $backup",
-            '- The session ends in about 5h20m; the next one starts automatically.'
+            "- Chain to the next session: $chain",
+            '- The session ends in about 5h20m.'
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: 6. Session, with a backup every 10 minutes
@@ -211,12 +231,14 @@ jobs:
 
           # Never copy a live SQLite file. A half-written database restored next
           # session is the one failure this whole setup exists to avoid.
+          # Everything is backed up except the live database files. Copying a SQLite
+          # file while n8n is writing to it produces a torn database, and the next
+          # session would restore that and lose the workflows and credentials it holds.
+          # The final sync at session end copies them, with n8n stopped.
           $excludes = @(
             '--exclude', '**/*.sqlite',
             '--exclude', '**/*.sqlite-wal',
-            '--exclude', '**/*.sqlite-shm',
-            '--exclude', '**/*.log',
-            '--exclude', '**/tools/npm-cache/**'
+            '--exclude', '**/*.sqlite-shm'
           )
 
           $end = (Get-Date).AddMinutes($minutes)
@@ -255,6 +277,9 @@ jobs:
 
           $rclone = (Get-ChildItem $env:RCLONE_DIR -Recurse -Filter 'rclone.exe' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
           if ($rclone -and $env:BACKUP_OK -eq 'true') {
+            # n8n is stopped, so this copies the database too: the whole workspace,
+            # nothing excluded. sync also deletes anything on Drive that is no longer
+            # here, so the old copy is replaced rather than piling up.
             & $rclone sync $env:WORKSPACE_DIR $env:BACKUP_REMOTE --create-empty-src-dirs --max-delete 500 --transfers 8 --checkers 8 --timeout 10m
             Write-Host "final sync exit code: $LASTEXITCODE"
           } elseif ($rclone) {
