@@ -306,7 +306,9 @@ jobs:
           # answer stays false and the instance is not published to the internet.
           if (-not $ownerExists) {
             $probe = Join-Path $env:N8N_PREFIX 'owner-check.js'
-            $js = 'const D=require("better-sqlite3");const d=new D(process.argv[2],{readonly:true,fileMustExist:true});console.log(d.prepare("select count(*) as n from user").get().n);'
+            # Resolve the driver from n8n's own folder so it is found whether npm hoisted
+            # it to the prefix root or left it nested under n8n.
+            $js = 'const D=require(require.resolve("better-sqlite3",{paths:[process.env.N8N_PREFIX+"/node_modules/n8n"]}));const d=new D(process.argv[2],{readonly:true,fileMustExist:true});console.log(d.prepare("select count(*) as n from user").get().n);'
             Set-Content -Path $probe -Value $js -Encoding utf8
             # N8N_USER_FOLDER is the folder n8n creates its .n8n directory inside, so the
             # database is one level down. Look for it rather than assume the layout.
