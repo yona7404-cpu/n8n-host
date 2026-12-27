@@ -38,7 +38,7 @@ jobs:
       - name: 0. Check required secrets
         shell: pwsh
         env:
-          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+          TS_AUTHKEY: ${{ secrets.TS_AUTH_KEY }}
           RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
           N8N_KEY: ${{ secrets.N8N_KEY }}
           GH_PAT: ${{ secrets.GH_PAT }}
@@ -56,7 +56,7 @@ jobs:
       - name: 1. Join the tailnet
         shell: pwsh
         env:
-          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+          TS_AUTHKEY: ${{ secrets.TS_AUTH_KEY }}
         run: |
           $ErrorActionPreference = 'Stop'
           $installer = Join-Path $env:TEMP 'tailscale-setup.exe'
