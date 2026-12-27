@@ -120,7 +120,40 @@ jobs:
           if (-not (Test-Path $node)) { throw 'Node.js did not install.' }
           Write-Host "Node $(& $node -v) installed."
 
-      - name: 4. Start n8n in the background
+      - name: 4. Install n8n
+        # Installing in its own step, in the foreground, so a slow or failing npm
+        # install is visible here instead of hiding behind a health-check timeout.
+        shell: pwsh
+        env:
+          N8N_KEY: ${{ secrets.N8N_KEY }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $env:Path = 'C:\Program Files\nodejs;' + $env:Path
+          $env:npm_config_cache = $env:NPM_CACHE
+          $n8nCmd = Join-Path $env:N8N_PREFIX 'n8n.cmd'
+          if (Test-Path $n8nCmd) {
+            Write-Host 'n8n is already installed from this session start.'
+            exit 0
+          }
+          New-Item -ItemType Directory -Force -Path $env:N8N_PREFIX | Out-Null
+          Write-Host "Installing n8n with npm (cache: $env:NPM_CACHE)..."
+          $log = Join-Path $env:N8N_HOME 'npm-install.log'
+          & 'C:\Program Files\nodejs\npm.cmd' install -g n8n --prefix $env:N8N_PREFIX --no-audit --fetch-retries 5 --fetch-retry-maxtimeout 120000 *>> $log
+          $code = $LASTEXITCODE
+          Write-Host "npm install exit code: $code"
+          if ($code -ne 0) {
+            Write-Host '--- last 60 lines of npm-install.log ---'
+            if (Test-Path $log) { Get-Content $log -Tail 60 | ForEach-Object { Write-Host $_ } }
+            throw "npm install failed with exit code $code"
+          }
+          if (-not (Test-Path $n8nCmd)) {
+            Write-Host "n8n.cmd was not created at $n8nCmd; contents of $env:N8N_PREFIX:"
+            Get-ChildItem $env:N8N_PREFIX -ErrorAction SilentlyContinue | Select-Object -First 30 | ForEach-Object { Write-Host $_.Name }
+            throw 'npm finished but n8n.cmd is missing.'
+          }
+          Write-Host 'n8n installed.'
+
+      - name: 5. Start n8n in the background
         shell: pwsh
         env:
           N8N_KEY: ${{ secrets.N8N_KEY }}
@@ -148,15 +181,6 @@ jobs:
             'function Note($text) { "[$(Get-Date -Format o)] $text" | Out-File -FilePath $log -Append -Encoding utf8 }',
             '$n8nCmd = Join-Path $env:N8N_PREFIX "n8n.cmd"',
             'while ($true) {',
-            '  if (-not (Test-Path $n8nCmd)) {',
-            '    Note "installing n8n"',
-            '    & "C:\Program Files\nodejs\npm.cmd" install -g n8n --prefix $env:N8N_PREFIX *>> $log',
-            '    if (-not (Test-Path $n8nCmd)) {',
-            '      Note "install failed; retrying in 60s"',
-            '      Start-Sleep -Seconds 60',
-            '      continue',
-            '    }',
-            '  }',
             '  Note "starting n8n"',
             '  & $n8nCmd start *>> $log',
             '  Note "n8n exited; restarting in 15s"',
@@ -168,7 +192,7 @@ jobs:
           Start-Process -FilePath 'pwsh.exe' -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$runner`"" -WindowStyle Hidden
           Write-Host 'n8n runner started in the background.'
 
-      - name: 5. Wait for n8n, then publish it with Funnel
+      - name: 6. Wait for n8n, then publish it with Funnel
         shell: pwsh
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
@@ -251,7 +275,7 @@ jobs:
             '- The session ends in about 5h20m.'
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
-      - name: 6. Session, with a backup every 10 minutes
+      - name: 7. Session, with a backup every 10 minutes
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -286,7 +310,7 @@ jobs:
             }
           }
 
-      - name: 7. Stop n8n, export workflows, final sync, leave the tailnet
+      - name: 8. Stop n8n, export workflows, final sync, leave the tailnet
         if: always()
         shell: pwsh
         env:
@@ -342,7 +366,7 @@ jobs:
             Write-Host "tailscale logout exit code: $LASTEXITCODE"
           }
 
-      - name: 8. Start the next session
+      - name: 9. Start the next session
         if: always() && !cancelled()
         shell: pwsh
         env:
