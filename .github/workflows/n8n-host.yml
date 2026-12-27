@@ -26,13 +26,13 @@ env:
   NPM_CACHE: 'C:\Workspace\tools\npm-cache'
   N8N_PREFIX: 'C:\n8n'
   N8N_PORT: '5678'
-  SESSION_MINUTES: '330'
+  SESSION_MINUTES: '280'
   N8N_HOSTNAME: 'n8n'
 
 jobs:
   n8n:
     runs-on: windows-latest
-    timeout-minutes: 350
+    timeout-minutes: 345
 
     steps:
       - name: 0. Check required secrets
@@ -272,7 +272,7 @@ jobs:
             "- Public URL: $public",
             "- Backups: $backup",
             "- Chain to the next session: $chain",
-            '- The session ends in about 5h20m.'
+            '- The session ends in about 4h40m.'
           ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       - name: 7. Session, with a backup every 10 minutes
