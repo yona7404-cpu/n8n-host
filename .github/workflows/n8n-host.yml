@@ -304,8 +304,12 @@ jobs:
             $probe = Join-Path $env:N8N_PREFIX 'owner-check.js'
             $js = 'const D=require("better-sqlite3");const d=new D(process.argv[2],{readonly:true,fileMustExist:true});console.log(d.prepare("select count(*) as n from user").get().n);'
             Set-Content -Path $probe -Value $js -Encoding utf8
-            $db = Join-Path $env:N8N_HOME 'database.sqlite'
-            $out = & 'C:\Program Files\nodejs\node.exe' $probe $db 2>$null
+            # N8N_USER_FOLDER is the folder n8n creates its .n8n directory inside, so the
+            # database is one level down. Look for it rather than assume the layout.
+            $db = (Get-ChildItem $env:N8N_HOME -Recurse -Filter 'database.sqlite' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+            if (-not $db) { Write-Warning 'Could not find database.sqlite under the n8n home.' }
+            $out = $null
+            if ($db) { $out = & 'C:\Program Files\nodejs\node.exe' $probe $db 2>$null }
             if ($LASTEXITCODE -eq 0 -and $out) {
               $count = 0
               [void][int]::TryParse((($out | Select-Object -Last 1) -as [string]).Trim(), [ref]$count)
