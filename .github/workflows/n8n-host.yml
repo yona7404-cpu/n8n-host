@@ -32,7 +32,7 @@ env:
 jobs:
   n8n:
     runs-on: windows-latest
-    timeout-minutes: 345
+    timeout-minutes: 355
 
     steps:
       - name: 0. Check required secrets
@@ -277,6 +277,11 @@ jobs:
 
       - name: 7. Session, with a backup every 10 minutes
         shell: pwsh
+        # A step timeout fails this step but does NOT cancel the job, so step 8 and
+        # step 9 still run and the chain survives even if the session overruns.
+        # A job-level timeout counts as a cancellation, which is why run 5 died
+        # without chaining. 300 = 280 minutes of session plus 20 minutes of slack.
+        timeout-minutes: 300
         env:
           N8N_KEY: ${{ secrets.N8N_KEY }}
         run: |
