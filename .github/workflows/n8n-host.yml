@@ -197,9 +197,12 @@ jobs:
               Write-Host 'The runner never wrote a log at all.'
             }
             "N8N_STATUS=not-ready" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            "N8N_OK=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
             @('## n8n', '', '- Status: NOT RUNNING (log is printed in step 5)', "- Backups: $backup") |
               Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
-            exit 0
+            # Fail here on purpose: a green run that silently wasted five hours and
+            # then chained into another broken one is worse than a red run.
+            exit 1
           }
 
           # n8n's setup page lets whoever reaches it first create the owner account.
@@ -234,6 +237,7 @@ jobs:
             Write-Host 'Open the URL from a device on Tailscale and create the owner account; the next session will go public.'
           }
           "N8N_STATUS=$status" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "N8N_OK=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
           $chain = 'on'
           if ([string]::IsNullOrWhiteSpace($env:GH_PAT)) { $chain = 'OFF - GH_PAT is empty' }
@@ -347,6 +351,10 @@ jobs:
           $ErrorActionPreference = 'Stop'
           if ($env:SESSION_STARTED -ne 'true') {
             Write-Host 'The session never started, so the next one was not requested.'
+            exit 0
+          }
+          if ($env:N8N_OK -ne 'true') {
+            Write-Host 'n8n never came up in this session, so the next one was not requested.'
             exit 0
           }
           if ([string]::IsNullOrWhiteSpace($env:GH_PAT)) {
