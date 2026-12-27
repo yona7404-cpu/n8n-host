@@ -23,8 +23,9 @@ env:
   BACKUP_REMOTE: 'gdrive:n8n-backup'
   N8N_HOME: 'C:\Workspace\n8n'
   N8N_BACKUP: 'C:\Workspace\n8n-backup'
-  NPM_CACHE: 'C:\Workspace\tools\npm-cache'
-  N8N_PREFIX: 'C:\n8n'
+  NPM_CACHE: 'C:\npm-cache'
+  N8N_PREFIX: 'C:\Workspace\n8n-prefix'
+  N8N_TARBALL: 'C:\Workspace\n8n-prefix.tar.gz'
   N8N_PORT: '5678'
   SESSION_MINUTES: '280'
   N8N_HOSTNAME: 'n8n'
@@ -97,6 +98,20 @@ jobs:
             & $rclone mkdir $env:BACKUP_REMOTE --timeout 2m
             & $rclone copy $env:BACKUP_REMOTE $env:WORKSPACE_DIR --create-empty-src-dirs --transfers 8 --checkers 8 --timeout 10m
             if ($LASTEXITCODE -ne 0) { throw "Restore failed with exit code $LASTEXITCODE" }
+
+            # Older sessions kept a copy of the npm cache in here. n8n now travels as a
+            # single tarball, so drop the cache locally and let the final sync mirror the
+            # deletion to Drive. It is the bulk of what made the restore take 20 minutes.
+            $staleCache = Join-Path $env:WORKSPACE_DIR 'tools\npm-cache'
+            if (Test-Path $staleCache) {
+              Write-Host 'Removing the old npm cache from the workspace.'
+              Remove-Item $staleCache -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            # And take it off Drive in one go. Left to the sync it would be thousands of
+            # separate deletions, which trips the periodic sync's --max-delete guard.
+            & $rclone purge "$env:BACKUP_REMOTE/tools/npm-cache" --timeout 5m 2>$null
+            Write-Host "purge of the old remote npm cache exit code: $LASTEXITCODE"
+
             "BACKUP_OK=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
             Write-Host 'Restored from Google Drive.'
           } catch {
@@ -121,8 +136,10 @@ jobs:
           Write-Host "Node $(& $node -v) installed."
 
       - name: 4. Install n8n
-        # Installing in its own step, in the foreground, so a slow or failing npm
-        # install is visible here instead of hiding behind a health-check timeout.
+        # The installed tree lives in the workspace and travels as ONE file. A cold
+        # npm install is ~24 minutes; unpacking a tarball is a couple. The version is
+        # read from the registry every session so the install only runs when there is
+        # actually something newer.
         shell: pwsh
         env:
           N8N_KEY: ${{ secrets.N8N_KEY }}
@@ -131,14 +148,41 @@ jobs:
           $env:Path = 'C:\Program Files\nodejs;' + $env:Path
           $env:npm_config_cache = $env:NPM_CACHE
           $n8nCmd = Join-Path $env:N8N_PREFIX 'n8n.cmd'
+          $log = 'C:\npm-install.log'
+
+          $want = $null
+          try {
+            $want = (Invoke-RestMethod -Uri 'https://registry.npmjs.org/n8n/latest' -TimeoutSec 30).version
+            Write-Host "Newest n8n on npm: $want"
+          } catch {
+            Write-Warning "Could not read the newest n8n version: $($_.Exception.Message)"
+          }
+
+          if (-not (Test-Path $n8nCmd) -and (Test-Path $env:N8N_TARBALL)) {
+            Write-Host "Unpacking n8n from $env:N8N_TARBALL"
+            New-Item -ItemType Directory -Force -Path $env:WORKSPACE_DIR | Out-Null
+            tar -xzf $env:N8N_TARBALL -C $env:WORKSPACE_DIR
+            Write-Host "tar exit code: $LASTEXITCODE"
+          }
+
+          $have = $null
           if (Test-Path $n8nCmd) {
-            Write-Host 'n8n is already installed from this session start.'
+            try {
+              $have = ((& $n8nCmd --version 2>$null) | Where-Object { $_ } | Select-Object -Last 1)
+              if ($have) { $have = $have.ToString().Trim() }
+            } catch { }
+            Write-Host "Installed n8n: $have"
+          }
+
+          if ($have -and (-not $want -or $have -eq $want)) {
+            Write-Host "n8n $have is already current; skipping the install."
             exit 0
           }
+
           New-Item -ItemType Directory -Force -Path $env:N8N_PREFIX | Out-Null
-          Write-Host "Installing n8n with npm (cache: $env:NPM_CACHE)..."
-          $log = Join-Path $env:N8N_HOME 'npm-install.log'
-          & 'C:\Program Files\nodejs\npm.cmd' install -g n8n --prefix $env:N8N_PREFIX --no-audit --fetch-retries 5 --fetch-retry-maxtimeout 120000 *>> $log
+          $target = if ($want) { "n8n@$want" } else { 'n8n' }
+          Write-Host "Installing $target with npm..."
+          & 'C:\Program Files\nodejs\npm.cmd' install -g $target --prefix $env:N8N_PREFIX --no-audit --fetch-retries 5 --fetch-retry-maxtimeout 120000 *>> $log
           $code = $LASTEXITCODE
           Write-Host "npm install exit code: $code"
           if ($code -ne 0) {
@@ -150,6 +194,14 @@ jobs:
             Write-Host "n8n.cmd was not created at $n8nCmd; contents of $env:N8N_PREFIX:"
             Get-ChildItem $env:N8N_PREFIX -ErrorAction SilentlyContinue | Select-Object -First 30 | ForEach-Object { Write-Host $_.Name }
             throw 'npm finished but n8n.cmd is missing.'
+          }
+
+          # Repack so the next session unpacks instead of installing again.
+          Remove-Item $env:N8N_TARBALL -Force -ErrorAction SilentlyContinue
+          tar -czf $env:N8N_TARBALL -C $env:WORKSPACE_DIR 'n8n-prefix'
+          Write-Host "tar exit code: $LASTEXITCODE"
+          if (Test-Path $env:N8N_TARBALL) {
+            Write-Host "tarball size: $([int]((Get-Item $env:N8N_TARBALL).Length / 1MB)) MB"
           }
           Write-Host 'n8n installed.'
 
@@ -248,9 +300,15 @@ jobs:
               $status = 'public'
               Write-Host "n8n is public at $public"
             } else {
-              $public = 'NOT PUBLISHED - the funnel command failed'
-              $status = 'local-only'
-              Write-Warning "Funnel failed with exit code $funnelCode."
+              # Funnel can fail for reasons only the tailnet owner can fix, usually
+              # because Funnel is not enabled for the tailnet. Fall back to serve so
+              # the instance is still reachable from his own devices instead of
+              # being published nowhere at all.
+              Write-Warning "Funnel failed with exit code $funnelCode. Falling back to the tailnet."
+              & $env:TAILSCALE_EXE serve --bg 5678
+              Write-Host "serve exit code: $LASTEXITCODE"
+              $public = "https://$env:TAILSCALE_DNS (tailnet only - Funnel is not enabled on the tailnet)"
+              $status = 'tailnet-only'
             }
           } else {
             & $env:TAILSCALE_EXE serve --bg 5678
@@ -304,7 +362,8 @@ jobs:
             '--exclude', '**/*.sqlite-shm',
             '--exclude', '**/tools/npm-cache/**',
             '--exclude', 'tools/npm-cache/**',
-            '--exclude', 'npm-cache/**'
+            '--exclude', 'npm-cache/**',
+            '--exclude', 'n8n-prefix/**'
           )
 
           $n8nCmd = Join-Path $env:N8N_PREFIX 'n8n.cmd'
@@ -378,8 +437,24 @@ jobs:
             # n8n is stopped, so this copies the database too: the whole workspace,
             # nothing excluded. sync also deletes anything on Drive that is no longer
             # here, so the old copy is replaced rather than piling up.
-            & $rclone sync $env:WORKSPACE_DIR $env:BACKUP_REMOTE --create-empty-src-dirs --transfers 8 --checkers 8 --timeout 10m
+            & $rclone sync $env:WORKSPACE_DIR $env:BACKUP_REMOTE --create-empty-src-dirs --transfers 8 --checkers 8 --timeout 10m --exclude 'n8n-prefix/**'
             Write-Host "final sync exit code: $LASTEXITCODE"
+
+            # The live copy above always holds the newest state, and nothing older. That
+            # is what makes it small, but it also means a mistake is mirrored within
+            # minutes. So keep one dated snapshot per day and the last three of them.
+            # The program itself is left out: a snapshot is about his data, not the tarball.
+            $today = (Get-Date).ToString('yyyy-MM-dd')
+            $snapRoot = 'gdrive:n8n-snapshots'
+            & $rclone copy $env:WORKSPACE_DIR "$snapRoot/$today" --create-empty-src-dirs --transfers 8 --checkers 8 --timeout 10m --exclude 'n8n-prefix/**' --exclude 'n8n-prefix.tar.gz'
+            Write-Host "daily snapshot $today exit code: $LASTEXITCODE"
+
+            $days = & $rclone lsf $snapRoot --dirs-only 2>$null | Where-Object { $_ -match '^\d{4}-\d{2}-\d{2}/$' } | Sort-Object -Descending
+            foreach ($d in ($days | Select-Object -Skip 3)) {
+              $name = $d.TrimEnd('/')
+              & $rclone purge "$snapRoot/$name" 2>$null
+              Write-Host "removed old snapshot $name (exit $LASTEXITCODE)"
+            }
           } elseif ($rclone) {
             Write-Warning 'Skipping the final sync: this session could not reach Google Drive.'
           }
