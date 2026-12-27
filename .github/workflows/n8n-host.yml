@@ -292,7 +292,28 @@ jobs:
             $settings = Invoke-RestMethod -Uri 'http://127.0.0.1:5678/rest/settings' -TimeoutSec 15
             if ($settings.data.userManagement.showSetupOnFirstLoad -eq $false) { $ownerExists = $true }
           } catch {
-            Write-Warning "Could not read the n8n setup state: $($_.Exception.Message)"
+            Write-Warning "Could not read the setup state over HTTP: $($_.Exception.Message)"
+          }
+
+          # n8n 2.x no longer answers /rest/settings, so the check above comes back 404
+          # and would send a claimed instance down the tailnet-only path for ever. When
+          # HTTP tells us nothing, ask the database: a row in "user" is the only real
+          # proof that an owner account exists. If this cannot be read either, the
+          # answer stays false and the instance is not published to the internet.
+          if (-not $ownerExists) {
+            $probe = Join-Path $env:N8N_PREFIX 'owner-check.js'
+            $js = 'const D=require("better-sqlite3");const d=new D(process.argv[2],{readonly:true,fileMustExist:true});console.log(d.prepare("select count(*) as n from user").get().n);'
+            Set-Content -Path $probe -Value $js -Encoding utf8
+            $db = Join-Path $env:N8N_HOME 'database.sqlite'
+            $out = & 'C:\Program Files\nodejs\node.exe' $probe $db 2>$null
+            if ($LASTEXITCODE -eq 0 -and $out) {
+              $count = 0
+              [void][int]::TryParse((($out | Select-Object -Last 1) -as [string]).Trim(), [ref]$count)
+              if ($count -gt 0) {
+                $ownerExists = $true
+                Write-Host "The database holds $count user account(s), so the owner exists."
+              }
+            }
           }
 
           if ($ownerExists) {
