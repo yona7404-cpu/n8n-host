@@ -107,10 +107,12 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          # n8n is tested against Node 20/22. The newest LTS is ahead of that, and a
+          # too-new Node is the most common reason n8n refuses to start.
           $index = Invoke-RestMethod -Uri 'https://nodejs.org/dist/index.json'
-          $lts = $index | Where-Object { $_.lts } | Select-Object -First 1
-          if (-not $lts) { throw 'Could not find a Node.js LTS release.' }
-          $version = $lts.version
+          $target = $index | Where-Object { $_.version -like 'v22.*' } | Select-Object -First 1
+          if (-not $target) { throw 'Could not find a Node.js 22 release.' }
+          $version = $target.version
           $msi = Join-Path $env:TEMP "node-$version-x64.msi"
           Invoke-WebRequest -Uri "https://nodejs.org/dist/$version/node-$version-x64.msi" -OutFile $msi -UseBasicParsing
           Start-Process -FilePath 'msiexec.exe' -ArgumentList "/i `"$msi`" /qn /norestart" -Wait
@@ -185,25 +187,51 @@ jobs:
           if ($env:BACKUP_OK -eq 'true') { $backup = 'on' }
 
           if (-not $ready) {
-            Write-Warning 'n8n did not answer within 10 minutes; read C:\Workspace\n8n\n8n-runner.log.'
+            Write-Warning 'n8n did not answer within 10 minutes.'
+            $logPath = Join-Path $env:N8N_HOME 'n8n-runner.log'
+            if (Test-Path $logPath) {
+              Write-Host '--- last 100 lines of n8n-runner.log ---'
+              Get-Content $logPath -Tail 100 | ForEach-Object { Write-Host $_ }
+              Write-Host '--- end of log ---'
+            } else {
+              Write-Host 'The runner never wrote a log at all.'
+            }
             "N8N_STATUS=not-ready" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-            @('## n8n', '', '- Status: NOT RUNNING (see n8n-runner.log)', "- Backups: $backup") |
+            @('## n8n', '', '- Status: NOT RUNNING (log is printed in step 5)', "- Backups: $backup") |
               Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
             exit 0
           }
 
-          & $env:TAILSCALE_EXE funnel --bg --yes 5678
-          $funnelCode = $LASTEXITCODE
-          Write-Host "funnel exit code: $funnelCode"
+          # n8n's setup page lets whoever reaches it first create the owner account.
+          # Until an owner exists, publish to the tailnet only, never to the internet.
+          $ownerExists = $false
+          try {
+            $settings = Invoke-RestMethod -Uri 'http://127.0.0.1:5678/rest/settings' -TimeoutSec 15
+            if ($settings.data.userManagement.showSetupOnFirstLoad -eq $false) { $ownerExists = $true }
+          } catch {
+            Write-Warning "Could not read the n8n setup state: $($_.Exception.Message)"
+          }
 
-          $public = 'NOT PUBLISHED - the funnel command failed'
-          $status = 'local-only'
-          if ($funnelCode -eq 0) {
-            $public = "https://$env:TAILSCALE_DNS"
-            $status = 'running'
-            Write-Host "n8n is live at $public"
+          if ($ownerExists) {
+            & $env:TAILSCALE_EXE funnel --bg --yes 5678
+            $funnelCode = $LASTEXITCODE
+            Write-Host "funnel exit code: $funnelCode"
+            if ($funnelCode -eq 0) {
+              $public = "https://$env:TAILSCALE_DNS"
+              $status = 'public'
+              Write-Host "n8n is public at $public"
+            } else {
+              $public = 'NOT PUBLISHED - the funnel command failed'
+              $status = 'local-only'
+              Write-Warning "Funnel failed with exit code $funnelCode."
+            }
           } else {
-            Write-Warning "Funnel failed with exit code $funnelCode. n8n is running on the runner but is not reachable from the internet."
+            & $env:TAILSCALE_EXE serve --bg 5678
+            Write-Host "serve exit code: $LASTEXITCODE"
+            $public = "https://$env:TAILSCALE_DNS (tailnet only until the owner account exists)"
+            $status = 'tailnet-only'
+            Write-Host 'No owner account yet: published to the tailnet only.'
+            Write-Host 'Open the URL from a device on Tailscale and create the owner account; the next session will go public.'
           }
           "N8N_STATUS=$status" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
@@ -238,7 +266,8 @@ jobs:
           $excludes = @(
             '--exclude', '**/*.sqlite',
             '--exclude', '**/*.sqlite-wal',
-            '--exclude', '**/*.sqlite-shm'
+            '--exclude', '**/*.sqlite-shm',
+            '--exclude', '**/tools/npm-cache/**'
           )
 
           $end = (Get-Date).AddMinutes($minutes)
@@ -261,11 +290,28 @@ jobs:
         run: |
           $ErrorActionPreference = 'Continue'
 
-          # Stop n8n first, so the database on Drive is consistent.
+          # Stop the restart loop first: otherwise it brings n8n back up while the
+          # database is being copied, which is exactly the torn copy we must avoid.
+          Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -and ($_.CommandLine -like '*n8n-runner.ps1*') } |
+            ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch { } }
+          Start-Sleep -Seconds 3
+
           Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
             Where-Object { $_.CommandLine -and ($_.CommandLine -like '*n8n*') } |
             ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch { } }
-          Start-Sleep -Seconds 8
+
+          # Do not touch the database until nothing is listening on the port.
+          for ($i = 0; $i -lt 15; $i++) {
+            $listening = Get-NetTCPConnection -LocalPort 5678 -State Listen -ErrorAction SilentlyContinue
+            if (-not $listening) { break }
+            Start-Sleep -Seconds 2
+          }
+          if (Get-NetTCPConnection -LocalPort 5678 -State Listen -ErrorAction SilentlyContinue) {
+            Write-Warning 'n8n is still listening on 5678; the database copy may be inconsistent.'
+          } else {
+            Write-Host 'n8n is stopped and port 5678 is closed.'
+          }
 
           $n8nCmd = Join-Path $env:N8N_PREFIX 'n8n.cmd'
           if (Test-Path $n8nCmd) {
@@ -280,7 +326,7 @@ jobs:
             # n8n is stopped, so this copies the database too: the whole workspace,
             # nothing excluded. sync also deletes anything on Drive that is no longer
             # here, so the old copy is replaced rather than piling up.
-            & $rclone sync $env:WORKSPACE_DIR $env:BACKUP_REMOTE --create-empty-src-dirs --max-delete 500 --transfers 8 --checkers 8 --timeout 10m
+            & $rclone sync $env:WORKSPACE_DIR $env:BACKUP_REMOTE --create-empty-src-dirs --transfers 8 --checkers 8 --timeout 10m
             Write-Host "final sync exit code: $LASTEXITCODE"
           } elseif ($rclone) {
             Write-Warning 'Skipping the final sync: this session could not reach Google Drive.'
