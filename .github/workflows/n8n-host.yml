@@ -54,6 +54,10 @@ jobs:
             Write-Warning 'GH_PAT is empty: n8n will run this one session and will not chain.'
           }
 
+          # The session length is worked out later from this, so a slow install can never
+          # push the run past its own cap and leave the chain unfired.
+          "RUN_STARTED_UTC=$((Get-Date).ToUniversalTime().ToString('o'))" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: 1. Join the tailnet
         shell: pwsh
         env:
@@ -321,8 +325,17 @@ jobs:
           }
 
           if ($ownerExists) {
-            & $env:TAILSCALE_EXE funnel --bg --yes 5678
-            $funnelCode = $LASTEXITCODE
+            # This command can sit there for a long time when Funnel is not enabled on the
+            # tailnet, so give it a ceiling. Waiting 22 minutes on it once cost more than
+            # half the job's slack.
+            $funnelProc = Start-Process -FilePath $env:TAILSCALE_EXE -ArgumentList 'funnel', '--bg', '--yes', '5678' -NoNewWindow -PassThru
+            if (-not $funnelProc.WaitForExit(120000)) {
+              try { $funnelProc.Kill() } catch { }
+              Write-Warning 'funnel did not finish within 2 minutes; stopped waiting.'
+              $funnelCode = 1
+            } else {
+              $funnelCode = $funnelProc.ExitCode
+            }
             Write-Host "funnel exit code: $funnelCode"
             if ($funnelCode -eq 0) {
               $public = "https://$env:TAILSCALE_DNS"
@@ -373,7 +386,31 @@ jobs:
           N8N_KEY: ${{ secrets.N8N_KEY }}
         run: |
           $ErrorActionPreference = 'Stop'
+
+          # Work out how long this session can run from the time actually left, not from a
+          # fixed number. The job dies at JOB_BUDGET_MINUTES; the last RESERVE_MINUTES are
+          # kept for the final sync and for starting the next session. On a normal day the
+          # configured SESSION_MINUTES wins and nothing changes. On a day when the install
+          # ran long, the session simply ends earlier instead of the whole chain dying.
+          $JOB_BUDGET_MINUTES = 355
+          $RESERVE_MINUTES = 25
           $minutes = [int]$env:SESSION_MINUTES
+          try {
+            $started = [datetime]::Parse($env:RUN_STARTED_UTC, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+            $elapsed = [int]((Get-Date).ToUniversalTime() - $started).TotalMinutes
+            $available = $JOB_BUDGET_MINUTES - $elapsed - $RESERVE_MINUTES
+            Write-Host "Elapsed so far: $elapsed minutes. This session can run $available more."
+            if ($available -lt $minutes) {
+              $minutes = $available
+              Write-Warning "Shortening the session to $minutes minutes to stay inside the job budget."
+            }
+          } catch {
+            Write-Warning "Could not work out the remaining job budget; using SESSION_MINUTES."
+          }
+          if ($minutes -lt 20) {
+            Write-Warning "Only $minutes minutes left for the session. The chain will still fire, but n8n will barely be up."
+          }
+
           $rclone = $null
           if ($env:BACKUP_OK -eq 'true') {
             $rclone = (Get-ChildItem $env:RCLONE_DIR -Recurse -Filter 'rclone.exe' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
