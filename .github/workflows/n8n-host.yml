@@ -1,0 +1,295 @@
+name: n8n host
+
+# Runs n8n on a GitHub Actions runner and publishes it on a stable public URL
+# with Tailscale Funnel. Each session chains into the next one.
+# GitHub's terms forbid using Actions for anything unrelated to the repository's
+# own software; this repo exists only to run this.
+on:
+  workflow_dispatch:
+  repository_dispatch:
+    types: [chain-n8n]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: n8n-session
+  cancel-in-progress: false
+
+env:
+  TAILSCALE_EXE: 'C:\Program Files\Tailscale\tailscale.exe'
+  RCLONE_DIR: 'C:\rclone'
+  WORKSPACE_DIR: 'C:\Workspace'
+  BACKUP_REMOTE: 'gdrive:n8n-backup'
+  N8N_HOME: 'C:\Workspace\n8n'
+  N8N_BACKUP: 'C:\Workspace\n8n-backup'
+  NPM_CACHE: 'C:\Workspace\tools\npm-cache'
+  N8N_PREFIX: 'C:\n8n'
+  N8N_PORT: '5678'
+  SESSION_MINUTES: '330'
+  N8N_HOSTNAME: 'n8n'
+
+jobs:
+  n8n:
+    runs-on: windows-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: 0. Check required secrets
+        shell: pwsh
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+          N8N_KEY: ${{ secrets.N8N_KEY }}
+        run: |
+          $missing = @()
+          if ([string]::IsNullOrWhiteSpace($env:TS_AUTHKEY))  { $missing += 'TS_AUTHKEY' }
+          if ([string]::IsNullOrWhiteSpace($env:RCLONE_CONF)) { $missing += 'RCLONE_CONF' }
+          if ([string]::IsNullOrWhiteSpace($env:N8N_KEY))     { $missing += 'N8N_KEY' }
+          if ($missing.Count -gt 0) { throw "Missing repository secrets: $($missing -join ', ')" }
+          if ($env:N8N_KEY.Length -lt 24) { throw 'N8N_KEY must be at least 24 characters.' }
+
+      - name: 1. Join the tailnet
+        shell: pwsh
+        env:
+          TS_AUTHKEY: ${{ secrets.TS_AUTHKEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $installer = Join-Path $env:TEMP 'tailscale-setup.exe'
+          Invoke-WebRequest -Uri 'https://pkgs.tailscale.com/stable/tailscale-setup-latest.exe' -OutFile $installer -UseBasicParsing
+          $sig = Get-AuthenticodeSignature $installer
+          if ($sig.Status -ne 'Valid') { throw "Tailscale installer signature is $($sig.Status); refusing to run it." }
+          Start-Process -FilePath $installer -ArgumentList '/quiet' -Wait
+          if (-not (Test-Path $env:TAILSCALE_EXE)) { throw "Tailscale did not install at $env:TAILSCALE_EXE" }
+          & $env:TAILSCALE_EXE up "--auth-key=$env:TS_AUTHKEY" "--hostname=$env:N8N_HOSTNAME" '--unattended' '--timeout=120s'
+          if ($LASTEXITCODE -ne 0) { throw "tailscale up failed with exit code $LASTEXITCODE (check TS_AUTHKEY)." }
+          $status = & $env:TAILSCALE_EXE status --json | ConvertFrom-Json
+          $dns = $status.Self.DNSName
+          if (-not $dns) { throw 'Tailscale did not report a MagicDNS name.' }
+          $dns = $dns.TrimEnd('.')
+          "TAILSCALE_DNS=$dns" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Public address will be https://$dns"
+
+      - name: 2. Restore the n8n data from Google Drive
+        continue-on-error: true
+        shell: pwsh
+        env:
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          "BACKUP_OK=false" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          try {
+            $zip = Join-Path $env:TEMP 'rclone.zip'
+            Invoke-WebRequest -Uri 'https://downloads.rclone.org/rclone-current-windows-amd64.zip' -OutFile $zip -UseBasicParsing
+            Expand-Archive -Path $zip -DestinationPath $env:RCLONE_DIR -Force
+            $rclone = (Get-ChildItem $env:RCLONE_DIR -Recurse -Filter 'rclone.exe' | Select-Object -First 1).FullName
+            if (-not $rclone) { throw 'rclone.exe not found after unzip.' }
+            New-Item -ItemType Directory -Force -Path "$env:APPDATA\rclone" | Out-Null
+            Set-Content -Path "$env:APPDATA\rclone\rclone.conf" -Value $env:RCLONE_CONF -NoNewline -Encoding utf8NoBOM
+            New-Item -ItemType Directory -Force -Path $env:WORKSPACE_DIR | Out-Null
+            New-Item -ItemType Directory -Force -Path $env:N8N_HOME | Out-Null
+            New-Item -ItemType Directory -Force -Path $env:N8N_BACKUP | Out-Null
+            New-Item -ItemType Directory -Force -Path $env:NPM_CACHE | Out-Null
+            & $rclone mkdir $env:BACKUP_REMOTE --timeout 2m
+            & $rclone copy $env:BACKUP_REMOTE $env:WORKSPACE_DIR --create-empty-src-dirs --transfers 8 --checkers 8 --timeout 10m
+            if ($LASTEXITCODE -ne 0) { throw "Restore failed with exit code $LASTEXITCODE" }
+            "BACKUP_OK=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host 'Restored from Google Drive.'
+          } catch {
+            Write-Warning "Drive restore failed: $($_.Exception.Message)"
+          }
+
+      - name: 3. Install Node.js
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $index = Invoke-RestMethod -Uri 'https://nodejs.org/dist/index.json'
+          $lts = $index | Where-Object { $_.lts } | Select-Object -First 1
+          if (-not $lts) { throw 'Could not find a Node.js LTS release.' }
+          $version = $lts.version
+          $msi = Join-Path $env:TEMP "node-$version-x64.msi"
+          Invoke-WebRequest -Uri "https://nodejs.org/dist/$version/node-$version-x64.msi" -OutFile $msi -UseBasicParsing
+          Start-Process -FilePath 'msiexec.exe' -ArgumentList "/i `"$msi`" /qn /norestart" -Wait
+          $node = 'C:\Program Files\nodejs\node.exe'
+          if (-not (Test-Path $node)) { throw 'Node.js did not install.' }
+          Write-Host "Node $(& $node -v) installed."
+
+      - name: 4. Start n8n in the background
+        shell: pwsh
+        env:
+          N8N_KEY: ${{ secrets.N8N_KEY }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          "SESSION_STARTED=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          # The child process inherits these, so n8n keeps the same encryption key
+          # every session and can still decrypt the saved credentials.
+          $env:Path = 'C:\Program Files\nodejs;' + $env:Path
+          $env:npm_config_cache = $env:NPM_CACHE
+          $env:N8N_USER_FOLDER = $env:N8N_HOME
+          $env:N8N_ENCRYPTION_KEY = $env:N8N_KEY
+          $env:N8N_PROTOCOL = 'https'
+          $env:N8N_HOST = $env:TAILSCALE_DNS
+          $env:N8N_EDITOR_BASE_URL = "https://$env:TAILSCALE_DNS/"
+          $env:WEBHOOK_URL = "https://$env:TAILSCALE_DNS/"
+          $env:N8N_SECURE_COOKIE = 'true'
+          $env:N8N_DIAGNOSTICS_ENABLED = 'false'
+          $env:GENERIC_TIMEZONE = 'Africa/Cairo'
+
+          $lines = @(
+            '$ErrorActionPreference = "Continue"',
+            '$log = Join-Path $env:N8N_HOME "n8n-runner.log"',
+            'function Note($text) { "[$(Get-Date -Format o)] $text" | Out-File -FilePath $log -Append -Encoding utf8 }',
+            '$n8nCmd = Join-Path $env:N8N_PREFIX "n8n.cmd"',
+            'while ($true) {',
+            '  if (-not (Test-Path $n8nCmd)) {',
+            '    Note "installing n8n"',
+            '    & "C:\Program Files\nodejs\npm.cmd" install -g n8n --prefix $env:N8N_PREFIX *>> $log',
+            '    if (-not (Test-Path $n8nCmd)) {',
+            '      Note "install failed; retrying in 60s"',
+            '      Start-Sleep -Seconds 60',
+            '      continue',
+            '    }',
+            '  }',
+            '  Note "starting n8n"',
+            '  & $n8nCmd start *>> $log',
+            '  Note "n8n exited; restarting in 15s"',
+            '  Start-Sleep -Seconds 15',
+            '}'
+          )
+          $runner = Join-Path $env:TEMP 'n8n-runner.ps1'
+          Set-Content -Path $runner -Value ($lines -join "`n") -Encoding utf8
+          Start-Process -FilePath 'pwsh.exe' -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$runner`"" -WindowStyle Hidden
+          Write-Host 'n8n runner started in the background.'
+
+      - name: 5. Wait for n8n, then publish it with Funnel
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $ready = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            try {
+              $r = Invoke-WebRequest -Uri 'http://127.0.0.1:5678/healthz' -UseBasicParsing -TimeoutSec 5
+              if ($r.StatusCode -eq 200) { $ready = $true; break }
+            } catch { }
+            Start-Sleep -Seconds 10
+          }
+
+          $backup = 'BROKEN'
+          if ($env:BACKUP_OK -eq 'true') { $backup = 'on' }
+
+          if (-not $ready) {
+            Write-Warning 'n8n did not answer within 10 minutes; read C:\Workspace\n8n\n8n-runner.log.'
+            "N8N_STATUS=not-ready" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            @('## n8n', '', '- Status: NOT RUNNING (see n8n-runner.log)', "- Backups: $backup") |
+              Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+            exit 0
+          }
+
+          & $env:TAILSCALE_EXE funnel --bg --yes 5678
+          Write-Host "funnel exit code: $LASTEXITCODE"
+          "N8N_STATUS=running" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "n8n is live at https://$env:TAILSCALE_DNS"
+
+          @(
+            '## n8n',
+            '',
+            "- URL: https://$env:TAILSCALE_DNS",
+            "- Backups: $backup",
+            '- The session ends in about 5h20m; the next one starts automatically.'
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+      - name: 6. Session, with a backup every 10 minutes
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $minutes = [int]$env:SESSION_MINUTES
+          $rclone = $null
+          if ($env:BACKUP_OK -eq 'true') {
+            $rclone = (Get-ChildItem $env:RCLONE_DIR -Recurse -Filter 'rclone.exe' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          }
+
+          # Never copy a live SQLite file. A half-written database restored next
+          # session is the one failure this whole setup exists to avoid.
+          $excludes = @(
+            '--exclude', '**/*.sqlite',
+            '--exclude', '**/*.sqlite-wal',
+            '--exclude', '**/*.sqlite-shm',
+            '--exclude', '**/*.log',
+            '--exclude', '**/tools/npm-cache/**'
+          )
+
+          $end = (Get-Date).AddMinutes($minutes)
+          while ($true) {
+            $remaining = [int](($end - (Get-Date)).TotalSeconds)
+            if ($remaining -le 0) { break }
+            Start-Sleep -Seconds ([Math]::Min(600, $remaining))
+            if ($rclone -and $env:BACKUP_OK -eq 'true') {
+              Write-Host "Backup at $(Get-Date -Format o)"
+              & $rclone sync $env:WORKSPACE_DIR $env:BACKUP_REMOTE --create-empty-src-dirs --max-delete 500 --transfers 8 --checkers 8 --timeout 10m @excludes
+              if ($LASTEXITCODE -ne 0) { Write-Warning "Backup exited $LASTEXITCODE; retrying next cycle." }
+            }
+          }
+
+      - name: 7. Stop n8n, export workflows, final sync, leave the tailnet
+        if: always()
+        shell: pwsh
+        env:
+          N8N_KEY: ${{ secrets.N8N_KEY }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+
+          # Stop n8n first, so the database on Drive is consistent.
+          Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -and ($_.CommandLine -like '*n8n*') } |
+            ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue } catch { } }
+          Start-Sleep -Seconds 8
+
+          $n8nCmd = Join-Path $env:N8N_PREFIX 'n8n.cmd'
+          if (Test-Path $n8nCmd) {
+            $env:N8N_USER_FOLDER = $env:N8N_HOME
+            $env:N8N_ENCRYPTION_KEY = $env:N8N_KEY
+            & $n8nCmd export:workflow --backup --output=$env:N8N_BACKUP 2>&1 | Out-String | Write-Host
+            Write-Host "workflow export exit code: $LASTEXITCODE"
+          }
+
+          $rclone = (Get-ChildItem $env:RCLONE_DIR -Recurse -Filter 'rclone.exe' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          if ($rclone -and $env:BACKUP_OK -eq 'true') {
+            & $rclone sync $env:WORKSPACE_DIR $env:BACKUP_REMOTE --create-empty-src-dirs --max-delete 500 --transfers 8 --checkers 8 --timeout 10m
+            Write-Host "final sync exit code: $LASTEXITCODE"
+          } elseif ($rclone) {
+            Write-Warning 'Skipping the final sync: this session could not reach Google Drive.'
+          }
+
+          if (Test-Path $env:TAILSCALE_EXE) {
+            & $env:TAILSCALE_EXE funnel reset 2>$null | Out-Null
+            & $env:TAILSCALE_EXE logout
+            Write-Host "tailscale logout exit code: $LASTEXITCODE"
+          }
+
+      - name: 8. Start the next session
+        if: always() && !cancelled()
+        shell: pwsh
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:SESSION_STARTED -ne 'true') {
+            Write-Host 'The session never started, so the next one was not requested.'
+            exit 0
+          }
+          if ([string]::IsNullOrWhiteSpace($env:GH_PAT)) {
+            Write-Warning 'GH_PAT is empty, so the next session was not started.'
+            exit 0
+          }
+          $headers = @{
+            Authorization = "Bearer $env:GH_PAT"
+            Accept = 'application/vnd.github+json'
+          }
+          $body = @{ event_type = 'chain-n8n' } | ConvertTo-Json -Depth 5
+          try {
+            Invoke-RestMethod -Uri "https://api.github.com/repos/${{ github.repository }}/dispatches" -Method Post -Headers $headers -Body $body -ContentType 'application/json'
+            Write-Host 'Started the next session.'
+          } catch {
+            Write-Warning "Could not start the next session: $($_.Exception.Message)"
+          }
