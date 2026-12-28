@@ -167,6 +167,7 @@ jobs:
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
       - name: 3c. Restore the n8n install tree from the Actions cache
+        id: n8ncache
         # The install tree is the slowest part of the session. It used to travel as a
         # tarball through Drive: download it, then spend four minutes unpacking. The
         # Actions cache restores the folder directly and needs no unpacking. The key
@@ -250,6 +251,16 @@ jobs:
             Write-Host "tarball size: $([int]((Get-Item $env:N8N_TARBALL).Length / 1MB)) MB"
           }
           Write-Host 'n8n installed.'
+
+      - name: 4c. Save the n8n install tree to the Actions cache
+        # Deliberately here, not left to the cache action's own post step. The post
+        # step runs after step 9/12 has already dispatched the next session, so the
+        # next run starts before the cache exists and installs from scratch again.
+        if: steps.n8ncache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: C:\Workspace\n8n-prefix
+          key: n8n-${{ steps.ver.outputs.version }}
 
       - name: 5. Start n8n in the background
         shell: pwsh
