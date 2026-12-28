@@ -79,8 +79,36 @@ jobs:
           if ($sig.Status -ne 'Valid') { throw "Tailscale installer signature is $($sig.Status); refusing to run it." }
           Start-Process -FilePath $installer -ArgumentList '/quiet' -Wait
           if (-not (Test-Path $env:TAILSCALE_EXE)) { throw "Tailscale did not install at $env:TAILSCALE_EXE" }
-          & $env:TAILSCALE_EXE up "--auth-key=$env:TS_AUTHKEY" "--hostname=$env:N8N_HOSTNAME" '--unattended' '--timeout=120s'
-          if ($LASTEXITCODE -ne 0) { throw "tailscale up failed with exit code $LASTEXITCODE (check TS_AUTHKEY)." }
+
+          # Come back as the SAME node, not a new one. A new node means a new node key
+          # and a new TLS certificate for the same name, every session, and Let's
+          # Encrypt caps duplicate certificates for one name at five a week. That cap
+          # is what took the URL down: the node was connected and Funnel was on, but
+          # no certificate could be issued, so every HTTPS connection stalled at the
+          # handshake. Restoring the state folder keeps one identity, one certificate.
+          $stateDir = 'C:\ProgramData\Tailscale'
+          $savedState = Join-Path $env:WORKSPACE_DIR 'tailscale-state'
+          $haveSavedState = Test-Path (Join-Path $savedState 'server-state.conf')
+          if ($haveSavedState) {
+            Write-Host 'Restoring the saved tailnet identity.'
+            Stop-Service Tailscale -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 3
+            New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
+            Copy-Item (Join-Path $savedState '*') $stateDir -Recurse -Force -ErrorAction SilentlyContinue
+            Start-Service Tailscale -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 4
+          }
+
+          if ($haveSavedState) {
+            & $env:TAILSCALE_EXE up "--hostname=$env:N8N_HOSTNAME" '--unattended' '--timeout=120s'
+          }
+          if (-not $haveSavedState -or $LASTEXITCODE -ne 0) {
+            if ($haveSavedState) {
+              Write-Warning 'The saved identity did not come back; joining with the auth key instead.'
+            }
+            & $env:TAILSCALE_EXE up "--auth-key=$env:TS_AUTHKEY" "--hostname=$env:N8N_HOSTNAME" '--unattended' '--timeout=120s'
+            if ($LASTEXITCODE -ne 0) { throw "tailscale up failed with exit code $LASTEXITCODE (check TS_AUTHKEY)." }
+          }
           $status = & $env:TAILSCALE_EXE status --json | ConvertFrom-Json
           $dns = $status.Self.DNSName
           if (-not $dns) { throw 'Tailscale did not report a MagicDNS name.' }
@@ -577,6 +605,27 @@ jobs:
             Write-Host "workflow export exit code: $LASTEXITCODE"
           }
 
+          # Take the node down and keep its identity, before the sync so the state
+          # folder is part of this session's backup. down, never logout: logout
+          # deletes the node, and with it the node key and the certificate that this
+          # whole setup now depends on.
+          if (Test-Path $env:TAILSCALE_EXE) {
+            & $env:TAILSCALE_EXE funnel reset 2>$null | Out-Null
+            & $env:TAILSCALE_EXE down 2>$null | Out-Null
+            Write-Host "tailscale down exit code: $LASTEXITCODE"
+            $savedState = Join-Path $env:WORKSPACE_DIR 'tailscale-state'
+            try {
+              Stop-Service Tailscale -Force -ErrorAction SilentlyContinue
+              Start-Sleep -Seconds 3
+              New-Item -ItemType Directory -Force -Path $savedState | Out-Null
+              Copy-Item 'C:\ProgramData\Tailscale\*' $savedState -Recurse -Force -ErrorAction SilentlyContinue
+              $kept = (Get-ChildItem $savedState -File -ErrorAction SilentlyContinue | Measure-Object).Count
+              Write-Host "Saved the tailnet identity ($kept files)."
+            } catch {
+              Write-Warning "Could not save the tailnet identity: $($_.Exception.Message)"
+            }
+          }
+
           $rclone = (Get-ChildItem $env:RCLONE_DIR -Recurse -Filter 'rclone.exe' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
           if ($rclone -and $env:BACKUP_OK -eq 'true') {
             # n8n is stopped, so this copies the database too: the whole workspace,
@@ -604,11 +653,6 @@ jobs:
             Write-Warning 'Skipping the final sync: this session could not reach Google Drive.'
           }
 
-          if (Test-Path $env:TAILSCALE_EXE) {
-            & $env:TAILSCALE_EXE funnel reset 2>$null | Out-Null
-            & $env:TAILSCALE_EXE logout
-            Write-Host "tailscale logout exit code: $LASTEXITCODE"
-          }
 
       - name: 9. Start the next session
         if: always() && !cancelled()
