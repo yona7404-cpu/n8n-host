@@ -27,7 +27,7 @@ env:
   N8N_PREFIX: 'C:\Workspace\n8n-prefix'
   N8N_TARBALL: 'C:\Workspace\n8n-prefix.tar.gz'
   N8N_PORT: '5678'
-  SESSION_MINUTES: '280'
+  SESSION_MINUTES: '300'
   N8N_HOSTNAME: 'n8n'
 
 jobs:
@@ -109,7 +109,7 @@ jobs:
             New-Item -ItemType Directory -Force -Path $env:N8N_BACKUP | Out-Null
             New-Item -ItemType Directory -Force -Path $env:NPM_CACHE | Out-Null
             & $rclone mkdir $env:BACKUP_REMOTE --timeout 2m
-            & $rclone copy $env:BACKUP_REMOTE $env:WORKSPACE_DIR --create-empty-src-dirs --transfers 8 --checkers 8 --timeout 10m
+            & $rclone copy $env:BACKUP_REMOTE $env:WORKSPACE_DIR --create-empty-src-dirs --transfers 8 --checkers 8 --timeout 10m --exclude 'n8n-prefix/**' --exclude 'n8n-prefix.tar.gz'
             if ($LASTEXITCODE -ne 0) { throw "Restore failed with exit code $LASTEXITCODE" }
 
             # Older sessions kept a copy of the npm cache in here. n8n now travels as a
@@ -151,6 +151,35 @@ jobs:
           $node = 'C:\Program Files\nodejs\node.exe'
           if (-not (Test-Path $node)) { throw 'Node.js did not install.' }
           Write-Host "Node $(& $node -v) installed."
+
+      - name: 3b. Resolve the n8n version
+        id: ver
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $version = 'unknown'
+          try {
+            $version = (Invoke-RestMethod -Uri 'https://registry.npmjs.org/n8n/latest' -TimeoutSec 30).version
+          } catch {
+            Write-Warning "Could not read the newest n8n version: $($_.Exception.Message)"
+          }
+          Write-Host "Newest n8n on npm: $version"
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: 3c. Restore the n8n install tree from the Actions cache
+        # The install tree is the slowest part of the session. It used to travel as a
+        # tarball through Drive: download it, then spend four minutes unpacking. The
+        # Actions cache restores the folder directly and needs no unpacking. The key
+        # carries the version, so a new n8n release misses the exact key and falls back
+        # to the previous tree, which step 4 then upgrades in place instead of a cold
+        # install. Updates still arrive: the version is read from the registry every
+        # session, and a new one always produces a different key.
+        uses: actions/cache@v4
+        with:
+          path: C:\Workspace\n8n-prefix
+          key: n8n-${{ steps.ver.outputs.version }}
+          restore-keys: |
+            n8n-
 
       - name: 4. Install n8n
         # The installed tree lives in the workspace and travels as ONE file. A cold
@@ -418,8 +447,9 @@ jobs:
         # A step timeout fails this step but does NOT cancel the job, so step 8 and
         # step 9 still run and the chain survives even if the session overruns.
         # A job-level timeout counts as a cancellation, which is why run 5 died
-        # without chaining. 300 = 280 minutes of session plus 20 minutes of slack.
-        timeout-minutes: 300
+        # without chaining. 320 = 300 minutes of session plus 20 minutes of slack, and
+        # the job cap stays at 355 so an overrun still leaves room to export and chain.
+        timeout-minutes: 320
         env:
           N8N_KEY: ${{ secrets.N8N_KEY }}
         run: |
