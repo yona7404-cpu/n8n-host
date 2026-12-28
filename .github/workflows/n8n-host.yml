@@ -58,6 +58,15 @@ jobs:
           # push the run past its own cap and leave the chain unfired.
           "RUN_STARTED_UTC=$((Get-Date).ToUniversalTime().ToString('o'))" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+          # Windows Defender scans every file the restore and the unpack write, and on this
+          # runner that is most of the time those steps take. Exclude the folders n8n uses.
+          try {
+            Add-MpPreference -ExclusionPath $env:WORKSPACE_DIR, $env:NPM_CACHE -ErrorAction Stop
+            Write-Host "Defender exclusions added for $env:WORKSPACE_DIR and $env:NPM_CACHE."
+          } catch {
+            Write-Warning "Could not add Defender exclusions: $($_.Exception.Message)"
+          }
+
       - name: 1. Join the tailnet
         shell: pwsh
         env:
@@ -252,10 +261,14 @@ jobs:
           Start-Process -FilePath 'pwsh.exe' -ArgumentList "-NoProfile -ExecutionPolicy Bypass -File `"$runner`"" -WindowStyle Hidden
           Write-Host 'n8n runner started in the background.'
 
-      - name: 6. Wait for n8n, then publish it with Funnel
+      - name: 6. Wait for n8n, claim the owner, then publish it with Funnel
         shell: pwsh
         env:
           GH_PAT: ${{ secrets.GH_PAT }}
+          N8N_OWNER_EMAIL: ${{ secrets.N8N_OWNER_EMAIL }}
+          N8N_OWNER_PASSWORD: ${{ secrets.N8N_OWNER_PASSWORD }}
+          N8N_OWNER_FIRST: ${{ secrets.N8N_OWNER_FIRST }}
+          N8N_OWNER_LAST: ${{ secrets.N8N_OWNER_LAST }}
         run: |
           $ErrorActionPreference = 'Continue'
           $ready = $false
@@ -289,42 +302,64 @@ jobs:
             exit 1
           }
 
-          # n8n's setup page lets whoever reaches it first create the owner account.
-          # Until an owner exists, publish to the tailnet only, never to the internet.
-          $ownerExists = $false
-          try {
-            $settings = Invoke-RestMethod -Uri 'http://127.0.0.1:5678/rest/settings' -TimeoutSec 15
-            if ($settings.data.userManagement.showSetupOnFirstLoad -eq $false) { $ownerExists = $true }
-          } catch {
-            Write-Warning "Could not read the setup state over HTTP: $($_.Exception.Message)"
-          }
-
-          # n8n 2.x no longer answers /rest/settings, so the check above comes back 404
-          # and would send a claimed instance down the tailnet-only path for ever. When
-          # HTTP tells us nothing, ask the database: a row in "user" is the only real
-          # proof that an owner account exists. If this cannot be read either, the
-          # answer stays false and the instance is not published to the internet.
-          if (-not $ownerExists) {
-            $probe = Join-Path $env:N8N_PREFIX 'owner-check.js'
-            # Resolve the driver from n8n's own folder so it is found whether npm hoisted
-            # it to the prefix root or left it nested under n8n.
-            $js = 'const D=require(require.resolve("better-sqlite3",{paths:[process.env.N8N_PREFIX+"/node_modules/n8n"]}));const d=new D(process.argv[2],{readonly:true,fileMustExist:true});console.log(d.prepare("select count(*) as n from user").get().n);'
-            Set-Content -Path $probe -Value $js -Encoding utf8
-            # N8N_USER_FOLDER is the folder n8n creates its .n8n directory inside, so the
-            # database is one level down. Look for it rather than assume the layout.
-            $db = (Get-ChildItem $env:N8N_HOME -Recurse -Filter 'database.sqlite' -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
-            if (-not $db) { Write-Warning 'Could not find database.sqlite under the n8n home.' }
-            $out = $null
-            if ($db) { $out = & 'C:\Program Files\nodejs\node.exe' $probe $db 2>$null }
-            if ($LASTEXITCODE -eq 0 -and $out) {
-              $count = 0
-              [void][int]::TryParse((($out | Select-Object -Last 1) -as [string]).Trim(), [ref]$count)
-              if ($count -gt 0) {
-                $ownerExists = $true
-                Write-Host "The database holds $count user account(s), so the owner exists."
+          # Claim the instance owner before publishing anything. n8n's setup page
+          # lets whoever reaches it first create the owner account, so an
+          # unclaimed instance must never go public. POST /rest/owner/setup is the
+          # supported way to claim it (it is skipAuth), and its answer is also the
+          # only reliable test of whether an owner already exists: n8n replies
+          # "Instance owner already setup" when one does.
+          #
+          # This replaces the old check, which read /rest/settings (gone in n8n 2.x)
+          # and then counted rows in the user table. A fresh database always holds
+          # one shell owner row, so counting rows proved nothing, and the sqlite
+          # probe failed silently often enough that a claimed instance was treated
+          # as unclaimed for a whole session.
+          $ownerState = 'unknown'
+          $ownerEmail = $env:N8N_OWNER_EMAIL
+          $ownerPass = $env:N8N_OWNER_PASSWORD
+          if ([string]::IsNullOrWhiteSpace($ownerEmail) -or [string]::IsNullOrWhiteSpace($ownerPass)) {
+            Write-Warning 'N8N_OWNER_EMAIL or N8N_OWNER_PASSWORD is empty, so the owner cannot be claimed automatically.'
+            $ownerState = 'no-secrets'
+          } else {
+            $firstName = $env:N8N_OWNER_FIRST
+            if ([string]::IsNullOrWhiteSpace($firstName)) { $firstName = 'Yuki' }
+            $lastName = $env:N8N_OWNER_LAST
+            if ([string]::IsNullOrWhiteSpace($lastName)) { $lastName = 'Owner' }
+            $body = @{
+              email     = $ownerEmail
+              firstName = $firstName
+              lastName  = $lastName
+              password  = $ownerPass
+            } | ConvertTo-Json -Compress
+            try {
+              $r = Invoke-WebRequest -Uri 'http://127.0.0.1:5678/rest/owner/setup' -Method Post -ContentType 'application/json; charset=utf-8' -Body $body -UseBasicParsing -TimeoutSec 60
+              if ($r.StatusCode -eq 200) {
+                $ownerState = 'claimed-now'
+                Write-Host "Owner account created for $ownerEmail."
+              }
+            } catch {
+              $detail = ''
+              try { $detail = "$($_.ErrorDetails.Message)" } catch { }
+              if ([string]::IsNullOrWhiteSpace($detail)) {
+                try { $detail = $_.Exception.Message } catch { }
+              }
+              if ($detail -match 'already') {
+                $ownerState = 'already-claimed'
+                Write-Host 'An owner account already exists on this instance.'
+              } else {
+                $ownerState = 'failed'
+                Write-Warning "Could not claim the owner: $detail"
+                # The instance may not have finished its migrations, in which case
+                # the shell owner does not exist yet and the next session will do it.
+                $lastLog = Join-Path $env:N8N_HOME 'n8n-runner.log'
+                if (Test-Path $lastLog) { Get-Content $lastLog -Tail 30 | ForEach-Object { Write-Host $_ } }
               }
             }
           }
+          Write-Host "owner state: $ownerState"
+          "OWNER_STATE=$ownerState" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          $ownerExists = ($ownerState -eq 'claimed-now' -or $ownerState -eq 'already-claimed')
+
 
           if ($ownerExists) {
             # This command can sit there for a long time when Funnel is not enabled on the
@@ -357,10 +392,10 @@ jobs:
           } else {
             & $env:TAILSCALE_EXE serve --bg 5678
             Write-Host "serve exit code: $LASTEXITCODE"
-            $public = "https://$env:TAILSCALE_DNS (tailnet only until the owner account exists)"
+            $public = "https://$env:TAILSCALE_DNS (tailnet only - no owner account: $ownerState)"
             $status = 'tailnet-only'
-            Write-Host 'No owner account yet: published to the tailnet only.'
-            Write-Host 'Open the URL from a device on Tailscale and create the owner account; the next session will go public.'
+            Write-Warning "Not publishing publicly because the owner could not be confirmed ($ownerState)."
+            Write-Host 'Set the N8N_OWNER_EMAIL and N8N_OWNER_PASSWORD repository secrets so the run can claim the instance itself.'
           }
           "N8N_STATUS=$status" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "N8N_OK=true" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
@@ -372,6 +407,7 @@ jobs:
             '## n8n',
             '',
             "- Public URL: $public",
+            "- Owner account: $ownerState",
             "- Backups: $backup",
             "- Chain to the next session: $chain",
             '- The session ends in about 4h40m.'
